@@ -1,0 +1,360 @@
+---
+title: "Gene sets for the ST benchmark: all / HVG / SVG / HER2 markers"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+params:
+  cnts_dir: "~/Documents/science/her2st/data/ST-cnts"
+  spot_dir: "~/Documents/science/her2st/data/ST-spotfiles"
+  panel_file:  "~/Documents/science/results/panel_train.txt"
+  out_dir:     "~/Documents/science/results/gene_sets"
+  hvg_prop:    0.1
+  hvg_block_by_section: true
+  svg_method:  "sparkx"     # "sparkx" (Wang's recipe) or "morans_i" (fallback)
+  svg_min_sections: 30
+  svg_top_n:   20
+  svg_alpha:   0.05
+  spark_cores: 4
+  marker_min_spots: 1000
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(dplyr); library(tidyr); library(readr); library(ggplot2)
+```
+
+# What this builds
+
+Wang et al. 2025 (Nat Commun 16:1544) stratify PCC by **all genes / HVG / SVG**.
+This reproduces that on her2st ground truth, adds a **HER2 marker** stratum, and
+writes the lists to disk so every model is scored on identical gene sets.
+
+Ground truth only — no prediction file is read here.
+
+**Decisions taken, all recorded in `provenance.json`:**
+
+- **Scope:** computed *within* the 833-gene panel, not genome-wide. Predictions
+  exist only for those columns, so a gene outside the panel is unscoreable under
+  every model.
+- **Blocking:** `modelGeneVar` is fitted with `block = section`. her2st has
+  section-level batch effects strong enough to flip PCC signs; unblocked, total
+  variance absorbs between-section mean shifts and "highly variable" partly
+  means "batch-sensitive". Both lists are computed and the overlap reported — if
+  it is high, the choice is immaterial and you can say so in one line.
+- **SVG ranking:** Wang take the top 20 "by adjusted p", but p-values are per
+  section. Median adjusted p across sections tested is used.
+- **Library size:** computed from each section's FULL count matrix before
+  subsetting to the panel, matching how the 833-gene targets were built.
+
+Expect roughly **83 HVGs** (`prop = 0.1` of 833), not Wang's reported 30. Their
+n is not reproducible from the stated recipe; report your own and say how it was
+derived rather than tuning to match.
+
+## Install first (SPARK is GitHub-only and needs compilation)
+
+```{r}
+install.packages("BiocManager")
+BiocManager::install(c("scran", "scuttle", "SingleCellExperiment"))
+remotes::install_github("xzhoulab/SPARK")
+```
+
+If SPARK will not compile on the Mac, set `svg_method: "morans_i"` in the YAML.
+That is a substitute, not Wang's recipe, and is flagged in the provenance file.
+
+```{r deps}
+need <- c("scran", "scuttle", "SingleCellExperiment", "jsonlite")
+if (params$svg_method == "sparkx") need <- c(need, "SPARK")
+miss <- need[!vapply(need, requireNamespace, logical(1), quietly = TRUE)]
+if (length(miss)) stop("Missing packages: ", paste(miss, collapse = ", "),
+                       "\nSee the install block above.")
+library(SingleCellExperiment)
+```
+
+# 1. Panel
+
+```{r panel}
+read_list <- function(path) {
+  x <- trimws(readLines(path.expand(path)))
+  unique(x[nzchar(x) & !startsWith(x, "#")])
+}
+panel <- read_list(params$panel_file)
+
+if (mean(grepl("^ENSG[0-9]{11}$", panel)) > 0.5)
+  stop("Panel looks like Ensembl IDs (ENSG...), but her2st count columns are ",
+       "gene symbols. Convert the panel to symbols first, or every gene will ",
+       "silently zero-fill.")
+
+cat(sprintf("panel: %d genes, e.g. %s\n", length(panel),
+            paste(head(panel, 5), collapse = ", ")))
+```
+
+# 2. Ground truth
+
+```{r counts}
+cnt_files <- list.files(path.expand(params$cnts_dir),
+                        pattern = "\\.tsv(\\.gz)?$", full.names = TRUE)
+sections  <- sub("\\.tsv(\\.gz)?$", "", basename(cnt_files))
+names(cnt_files) <- sections
+stopifnot(length(cnt_files) > 0)
+cat(sprintf("%d sections found\n", length(sections)))
+
+load_section <- function(f) {
+  m <- as.matrix(read.delim(f, row.names = 1, check.names = FALSE))  # spots x genes
+  storage.mode(m) <- "double"
+  libsize <- rowSums(m)                      # FULL matrix, before subsetting
+  keep <- intersect(panel, colnames(m))
+  sub <- matrix(0, nrow(m), length(panel), dimnames = list(rownames(m), panel))
+  sub[, keep] <- m[, keep, drop = FALSE]     # zero-fill genes absent here
+  list(counts = t(sub), libsize = libsize, n_present = length(keep))
+}
+
+secs <- lapply(cnt_files, load_section)
+
+presence <- tibble(section = sections,
+                   n_spots = vapply(secs, function(s) ncol(s$counts), 1L),
+                   panel_present = vapply(secs, `[[`, 1L, "n_present"))
+if (all(presence$panel_present == 0))
+  stop("No panel gene matched any section. Identifier mismatch — check the ",
+       "panel file against colnames of one .tsv.gz.")
+presence
+```
+
+```{r assemble}
+counts  <- do.call(cbind, lapply(secs, `[[`, "counts"))
+libsize <- unlist(lapply(secs, `[[`, "libsize"), use.names = FALSE)
+sec_lab <- rep(sections, vapply(secs, function(s) ncol(s$counts), 1L))
+cat(sprintf("%d genes x %d spots\n", nrow(counts), ncol(counts)))
+```
+
+# 3. HVGs
+
+```{r hvg}
+keep_spot <- libsize > 0
+if (any(!keep_spot)) {
+  message(sprintf("Dropping %d spots with zero library size", sum(!keep_spot)))
+  counts  <- counts[, keep_spot, drop = FALSE]
+  libsize <- libsize[keep_spot]
+  sec_lab <- sec_lab[keep_spot]
+}
+
+sce <- SingleCellExperiment(assays = list(counts = counts))
+sce$section <- sec_lab
+sizeFactors(sce) <- libsize / mean(libsize)
+sce <- scuttle::logNormCounts(sce)
+
+fit_blocked   <- scran::modelGeneVar(sce, block = sce$section)
+fit_unblocked <- scran::modelGeneVar(sce)
+hvg_blocked   <- scran::getTopHVGs(fit_blocked,   prop = params$hvg_prop)
+hvg_unblocked <- scran::getTopHVGs(fit_unblocked, prop = params$hvg_prop)
+
+tibble(variant = c("blocked by section", "unblocked"),
+       n = c(length(hvg_blocked), length(hvg_unblocked)),
+       shared = length(intersect(hvg_blocked, hvg_unblocked)))
+```
+
+```{r hvg-pick}
+hvg     <- if (isTRUE(params$hvg_block_by_section)) hvg_blocked else hvg_unblocked
+hvg_fit <- if (isTRUE(params$hvg_block_by_section)) fit_blocked else fit_unblocked
+cat(sprintf("HVG set: %d genes\n", length(hvg)))
+head(hvg, 20)
+```
+
+```{r hvg-plot, fig.width = 6, fig.height = 4}
+as.data.frame(hvg_fit) |>
+  tibble::rownames_to_column("gene") |>
+  mutate(is_hvg = gene %in% hvg) |>
+  ggplot(aes(mean, total, colour = is_hvg)) +
+  geom_point(size = 0.7, alpha = 0.8) +
+  scale_colour_manual(values = c(`FALSE` = "grey72", `TRUE` = "#c0392b")) +
+  labs(x = "mean log-expression", y = "total variance", colour = "HVG",
+       title = "Mean-variance trend, 833-gene panel") +
+  theme_minimal() +
+  theme(plot.background = element_rect(fill = "white", colour = NA),
+        panel.grid.major = element_line(colour = "grey90"),
+        panel.grid.minor = element_blank())
+```
+
+# 4. SVGs
+
+```{r coords}
+# her2st spotfiles vary in naming and column set between copies of the repo.
+spot_file <- function(section) {
+  for (suf in c("_section.tsv", "_selection.tsv", ".tsv")) {
+    f <- file.path(path.expand(params$spot_dir), paste0(section, suf))
+    if (file.exists(f)) return(f)
+  }
+  NA_character_
+}
+
+coords_for <- function(section, spot_ids) {
+  f <- spot_file(section)
+  if (!is.na(f)) {
+    sp <- read.delim(f)
+    xy <- if (all(c("pixel_x", "pixel_y") %in% names(sp))) c("pixel_x", "pixel_y")
+          else if (all(c("new_x", "new_y") %in% names(sp)))  c("new_x", "new_y")
+          else if (all(c("x", "y") %in% names(sp)))          c("x", "y")
+          else NULL
+    if (!is.null(xy) && all(c("x", "y") %in% names(sp))) {
+      idx <- match(spot_ids, paste0(sp$x, "x", sp$y))
+      if (!anyNA(idx)) return(as.matrix(sp[idx, xy]))
+    }
+  }
+  # fall back to the array coordinates encoded in the spot id, e.g. "10x13"
+  p <- do.call(rbind, strsplit(spot_ids, "x", fixed = TRUE))
+  matrix(as.numeric(p), ncol = 2, dimnames = list(spot_ids, c("x", "y")))
+}
+
+# Sanity: geometry must look like a grid/tissue, not a line or a single point.
+chk <- coords_for(sections[1], colnames(secs[[1]]$counts))
+cat(sprintf("coord check on %s: x %.0f-%.0f, y %.0f-%.0f, n=%d\n",
+            sections[1], min(chk[,1]), max(chk[,1]),
+            min(chk[,2]), max(chk[,2]), nrow(chk)))
+```
+
+```{r svg}
+svg_sparkx <- function(section) {
+  cm  <- secs[[section]]$counts
+  ids <- colnames(cm)
+  cm  <- cm[rowSums(cm) > 0, , drop = FALSE]
+  res <- SPARK::sparkx(cm, coords_for(section, ids),
+                       numCores = params$spark_cores, option = "mixture")
+  tibble(section = section, gene = rownames(res$res_mtest),
+         p_adj = res$res_mtest$adjustedPval)
+}
+
+svg_morans <- function(section, k = 6) {
+  cm  <- secs[[section]]$counts
+  ids <- colnames(cm)
+  cm  <- cm[rowSums(cm) > 0, , drop = FALSE]
+  loc <- coords_for(section, ids)
+  cpm <- log1p(sweep(cm, 2, pmax(colSums(cm), 1), "/") * 1e4)
+  d   <- as.matrix(dist(loc)); diag(d) <- Inf
+  W   <- t(apply(d, 1, function(r) { w <- numeric(length(r))
+                                     w[order(r)[seq_len(k)]] <- 1; w }))
+  W   <- W / pmax(rowSums(W), 1); n <- nrow(W)
+  I <- apply(cpm, 1, function(z) { z <- z - mean(z)
+    if (sum(z^2) < 1e-12) return(NA_real_)
+    as.numeric(t(z) %*% W %*% z) / sum(z^2) })
+  # permutation-free normal approximation
+  E <- -1 / (n - 1); s <- sqrt(2 / (n * (n - 1)))
+  p <- pnorm((I - E) / s, lower.tail = FALSE)
+  tibble(section = section, gene = rownames(cpm),
+         p_adj = p.adjust(p, "BH"))
+}
+
+svg_fun <- if (params$svg_method == "sparkx") svg_sparkx else svg_morans
+
+svg_raw <- lapply(sections, function(s) {
+  message("SVG: ", s)
+  tryCatch(svg_fun(s), error = function(e) {
+    warning(sprintf("%s failed: %s", s, conditionMessage(e))); NULL })
+}) |> bind_rows()
+
+svg_summary <- svg_raw |>
+  group_by(gene) |>
+  summarise(n_sig = sum(p_adj < params$svg_alpha, na.rm = TRUE),
+            n_tested = n(), median_padj = median(p_adj, na.rm = TRUE),
+            .groups = "drop") |>
+  arrange(desc(n_sig), median_padj)
+
+cat(sprintf("%d genes significant in >%d of %d sections\n",
+            sum(svg_summary$n_sig > params$svg_min_sections),
+            params$svg_min_sections, length(sections)))
+head(svg_summary, 30)
+```
+
+```{r svg-pick}
+svg <- svg_summary |>
+  filter(n_sig > params$svg_min_sections) |>   # ">30 of 36": strictly greater
+  arrange(median_padj) |>
+  slice_head(n = params$svg_top_n) |>
+  pull(gene)
+cat(sprintf("SVG set: %d genes\n", length(svg))); svg
+```
+
+# 5. HER2 marker set
+
+The HER2-enriched genes of the PAM50 signature (Parker et al., J Clin Oncol
+2009), kept only if expressed in at least `r params$marker_min_spots` spots —
+Wang's sparsity threshold. Genes too sparse to correlate reliably are dropped
+rather than scored as noise.
+
+```{r marker}
+her2_genes <- c("ERBB2", "GRB7", "FGFR4", "TMEM45B", "GPR160", "EGFR")
+
+n_spots_expr <- rowSums(counts > 0)
+marker_tbl <- tibble(gene = her2_genes,
+                     in_panel = her2_genes %in% panel,
+                     n_spots  = n_spots_expr[match(her2_genes, rownames(counts))]) |>
+  mutate(kept = in_panel & !is.na(n_spots) & n_spots >= params$marker_min_spots)
+marker_tbl
+
+marker <- marker_tbl$gene[marker_tbl$kept]
+cat(sprintf("marker set: %d genes — %s\n", length(marker),
+            paste(marker, collapse = ", ")))
+```
+
+# 6. Checks
+
+```{r sanity}
+stopifnot(all(hvg %in% panel), all(svg %in% panel), all(marker %in% panel))
+
+bind_rows(
+  tibble(set = "all",    n = length(panel)),
+  tibble(set = "hvg",    n = length(hvg)),
+  tibble(set = "svg",    n = length(svg)),
+  tibble(set = "marker", n = length(marker))
+) |> mutate(pct_of_panel = round(100 * n / length(panel), 1))
+```
+
+```{r overlaps}
+tibble(pair = c("hvg n svg", "hvg n marker", "svg n marker"),
+       shared = c(length(intersect(hvg, svg)),
+                  length(intersect(hvg, marker)),
+                  length(intersect(svg, marker))))
+```
+
+# 7. Write
+
+```{r write}
+out <- path.expand(params$out_dir)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+
+writeLines(panel,  file.path(out, "gene_set_all.txt"))
+writeLines(hvg,    file.path(out, "gene_set_hvg.txt"))
+writeLines(svg,    file.path(out, "gene_set_svg.txt"))
+writeLines(marker, file.path(out, "gene_set_marker.txt"))
+
+tibble(gene = panel) |>
+  mutate(all = TRUE, hvg = gene %in% hvg,
+         svg = gene %in% svg, marker = gene %in% marker) |>
+  write_csv(file.path(out, "gene_set_membership.csv"))
+
+write_csv(svg_raw,     file.path(out, "svg_per_section.csv"))
+write_csv(svg_summary, file.path(out, "svg_summary.csv"))
+as.data.frame(fit_blocked)   |> tibble::rownames_to_column("gene") |>
+  write_csv(file.path(out, "modelgenevar_blocked.csv"))
+as.data.frame(fit_unblocked) |> tibble::rownames_to_column("gene") |>
+  write_csv(file.path(out, "modelgenevar_unblocked.csv"))
+
+jsonlite::write_json(list(
+  built = as.character(Sys.time()),
+  scope = "computed within the 833-gene panel, not genome-wide",
+  panel_file = params$panel_file, panel_n = length(panel),
+  hvg_method = "scran::modelGeneVar -> getTopHVGs",
+  hvg_prop = params$hvg_prop, hvg_blocked = params$hvg_block_by_section,
+  hvg_n = length(hvg), hvg_n_unblocked = length(hvg_unblocked),
+  svg_method = params$svg_method, svg_alpha = params$svg_alpha,
+  svg_min_sections = params$svg_min_sections,
+  svg_rank = "median adjusted p across sections tested",
+  svg_n = length(svg),
+  marker_source = "PAM50 HER2-enriched (Parker et al. 2009)",
+  marker_min_spots = params$marker_min_spots, marker_n = length(marker),
+  n_sections = length(sections),
+  sessionInfo = utils::capture.output(utils::sessionInfo())
+), file.path(out, "provenance.json"), auto_unbox = TRUE, pretty = TRUE)
+
+list.files(out)
+```
